@@ -43,6 +43,7 @@ func ResolveSingleRouteKey(ctx context.Context, meta *metadata.TypeMetadata, par
 		Table(table.Name).
 		ColumnExpr("?", bun.Ident(fkCol)).
 		Where("? = ?", bun.Ident(table.PKs[0].Name), parentID).
+		OrderExpr("? ASC", bun.Ident(table.PKs[0].Name)).
 		Limit(1).
 		Scan(ctx, &key)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -309,7 +309,7 @@ type TypeMetadata struct {
 	// Multi-tenant scoping
 	TenantField   string // Go field name holding tenant ID (e.g., "OrgID"). Set by WithTenantScope, inherited by children.
 	IsTenantTable bool   // If true, this IS the tenant entity — filter by PK instead of TenantField.
-	UseRLS        bool   // If true, wrap requests in a transaction with SET LOCAL app.tenant_id (PostgreSQL RLS).
+	UseRLS        bool   // If true, wrap requests in a transaction scoped to the tenant for database RLS (PostgreSQL, SQL Server).
 
 	// Partitioned access (scoped grants)
 	Partitions []Partition // Partitions this type is divided by. Set by WithPartition, inherited by children.

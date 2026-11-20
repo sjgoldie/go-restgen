@@ -16,8 +16,7 @@ type AfterCommitConfig[T any] struct {
 // Without RLS the hook runs as soon as the datastore write has committed. With
 // RLS (WithTenantScope(field, true)) the request transaction is owned by the
 // framework and the hook runs after that transaction commits, inside a fresh
-// transaction scoped to the same tenant via set_config('app.tenant_id', ...),
-// so datastore calls made from the hook are row-level-security scoped exactly
+// transaction the store has scoped to the same tenant, so datastore calls made from the hook are row-level-security scoped exactly
 // as they are during the request. If that transaction cannot be opened the
 // hook is skipped and the failure logged; it is never run unscoped.
 //

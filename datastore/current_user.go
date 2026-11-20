@@ -36,18 +36,19 @@ func ResolveKeyByField(ctx context.Context, meta *metadata.TypeMetadata, field, 
 
 	var idb bun.IDB = db
 	if meta.UseRLS && tenantID != "" {
-		tx, err := BeginTenantTx(ctx, db, tenantID)
+		tx, err := store.BeginTenantTx(ctx, tenantID)
 		if err != nil {
 			return "", err
 		}
 		defer func() { _ = tx.Rollback() }()
-		idb = tx
+		idb = tx.Tx()
 	}
 
 	query := idb.NewSelect().
 		Table(table.Name).
 		ColumnExpr("?", bun.Ident(table.PKs[0].Name)).
 		Where("? = ?", bun.Ident(col), value).
+		OrderExpr("? ASC", bun.Ident(table.PKs[0].Name)).
 		Limit(2)
 	if meta.TenantField != "" {
 		tenantCol, err := ColumnName(modelType, meta.TenantField)

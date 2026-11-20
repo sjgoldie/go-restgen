@@ -1,12 +1,16 @@
 package datastore
 
 import (
+	"context"
 	"database/sql"
+	"strings"
 	"time"
 
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/sqlitedialect"
 	"github.com/uptrace/bun/driver/sqliteshim"
+
+	apperrors "github.com/sjgoldie/go-restgen/errors"
 )
 
 // SQLite implements Store for SQLite databases
@@ -67,6 +71,23 @@ func (s *SQLite) GetTimeout() time.Duration {
 
 func (s *SQLite) IlikeOp() string {
 	return "LIKE"
+}
+
+// TranslateError maps SQLite UNIQUE and FOREIGN KEY constraint failures to
+// application errors.
+func (s *SQLite) TranslateError(err error) error {
+	if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return apperrors.ErrDuplicate
+	}
+	if strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+		return apperrors.ErrInvalidReference
+	}
+	return err
+}
+
+// BeginTenantTx always fails: SQLite has no row-level security.
+func (s *SQLite) BeginTenantTx(context.Context, string) (TenantTx, error) {
+	return TenantTx{}, ErrRLSNotSupported
 }
 
 func (s *SQLite) Cleanup() {

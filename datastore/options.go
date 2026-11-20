@@ -4,8 +4,9 @@ import "time"
 
 // Default per-query timeouts applied when WithTimeout is not given.
 const (
-	DefaultPostgresTimeout = 30 * time.Second
-	DefaultSQLiteTimeout   = 5 * time.Second
+	DefaultPostgresTimeout  = 30 * time.Second
+	DefaultSQLServerTimeout = 30 * time.Second
+	DefaultSQLiteTimeout    = 5 * time.Second
 )
 
 // Option configures a Store constructor.
@@ -17,8 +18,8 @@ type storeConfig struct {
 
 // WithTimeout sets the per-query timeout the datastore applies to every
 // operation on the store. Values of zero or less are ignored and the store's
-// default applies: DefaultPostgresTimeout for PostgreSQL, DefaultSQLiteTimeout
-// for SQLite.
+// default applies: DefaultPostgresTimeout for PostgreSQL,
+// DefaultSQLServerTimeout for SQL Server, DefaultSQLiteTimeout for SQLite.
 func WithTimeout(d time.Duration) Option {
 	return func(c *storeConfig) {
 		if d > 0 {

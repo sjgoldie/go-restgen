@@ -11,7 +11,7 @@ import (
 )
 
 func TestTranslateError(t *testing.T) {
-	w := &Wrapper[struct{}]{}
+	w := &Wrapper[struct{}]{Store: &SQLite{}}
 
 	tests := []struct {
 		name     string

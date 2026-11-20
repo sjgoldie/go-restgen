@@ -5,11 +5,9 @@ import (
 	"errors"
 	"reflect"
 	"testing"
-	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/uptrace/bun"
-	"github.com/uptrace/bun/dialect/pgdialect"
 
 	apperrors "github.com/sjgoldie/go-restgen/errors"
 	"github.com/sjgoldie/go-restgen/metadata"
@@ -143,26 +141,18 @@ type cuMissing struct {
 	ParentID      int    `bun:"parent_id"`
 }
 
-// sqlmockStore is a PostgreSQL-dialect Store backed by go-sqlmock, for RLS paths SQLite cannot run.
-type sqlmockStore struct{ db *bun.DB }
-
-func (s *sqlmockStore) GetDB() *bun.DB            { return s.db }
-func (s *sqlmockStore) GetTimeout() time.Duration { return 30 * time.Second }
-func (s *sqlmockStore) IlikeOp() string           { return "ILIKE" }
-func (s *sqlmockStore) Cleanup()                  {}
-
+// TestResolveKeyByField_RLS uses a PostgreSQL store backed by go-sqlmock, for the RLS path SQLite cannot run.
 func TestResolveKeyByField_RLS(t *testing.T) {
 	sqlDB, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
 	}
-	db := bun.NewDB(sqlDB, pgdialect.New())
-	t.Cleanup(func() { _ = db.Close() })
-	useStore(t, &sqlmockStore{db: db})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	useStore(t, NewPostgresWithDB(sqlDB))
 
 	mock.ExpectBegin()
 	mock.ExpectExec(`^SELECT set_config\('app\.tenant_id', 'org-a', true\)$`).WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectQuery(`^SELECT "id" FROM "cu_accounts" WHERE \("subject" = 'alice'\) AND \("org_id" = 'org-a'\)`).
+	mock.ExpectQuery(`^SELECT "id" FROM "cu_accounts" WHERE \("subject" = 'alice'\) AND \("org_id" = 'org-a'\) ORDER BY "id" ASC LIMIT 2$`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("7"))
 	mock.ExpectRollback()
 
@@ -173,6 +163,43 @@ func TestResolveKeyByField_RLS(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("the lookup must run in a transaction scoped to the tenant: %v", err)
+	}
+}
+
+// SQL Server needs an ORDER BY to take the first rows of a query. Without one bun adds a
+// placeholder sort column to the SELECT list, which the single-column scans here cannot take.
+func TestKeyLookups_SQLServer(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	mock.ExpectQuery(`^SELECT @@VERSION$`).WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (X64)"))
+	useStore(t, NewSQLServerWithDB(sqlDB))
+
+	mock.ExpectBegin()
+	mock.ExpectExec(`^EXEC sp_set_session_context @key = N'app\.tenant_id', @value = N'org-a'$`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`^SELECT "id" FROM "cu_accounts" WHERE \("subject" = N'alice'\) AND \("org_id" = N'org-a'\) ORDER BY "id" ASC OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY$`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("7"))
+	mock.ExpectRollback()
+	mock.ExpectExec(`^EXEC sp_set_session_context @key = N'app\.tenant_id', @value = NULL$`).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	account := &metadata.TypeMetadata{ModelType: reflect.TypeFor[cuAccount](), TenantField: "OrgID", UseRLS: true}
+	key, err := ResolveKeyByField(context.Background(), account, "Subject", "alice", "org-a")
+	if err != nil || key != "7" {
+		t.Errorf("ResolveKeyByField: got %q, %v", key, err)
+	}
+
+	mock.ExpectQuery(`^SELECT "subject" FROM "cu_accounts" WHERE \("id" = N'7'\) ORDER BY "id" ASC OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY$`).
+		WillReturnRows(sqlmock.NewRows([]string{"subject"}).AddRow("alice"))
+
+	single := &metadata.TypeMetadata{TypeName: "cuAccount", ModelType: reflect.TypeFor[cuAccount](), ParentMeta: account, ParentFKField: "Subject"}
+	key, err = ResolveSingleRouteKey(context.Background(), single, "7")
+	if err != nil || key != "alice" {
+		t.Errorf("ResolveSingleRouteKey: got %q, %v", key, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("sqlmock expectations not met: %v", err)
 	}
 }
 

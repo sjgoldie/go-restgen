@@ -152,7 +152,7 @@ router.RegisterRoutes[Model](builder, "/path",
 
     // Multi-tenant isolation
     router.WithTenantScope("OrgID"),        // auto-filter + auto-set tenant field from AuthInfo.TenantID
-    router.WithTenantScope("OrgID", true),  // also enable PostgreSQL Row-Level Security (set_config app.tenant_id)
+    router.WithTenantScope("OrgID", true),  // also enable database Row-Level Security (PostgreSQL, SQL Server) via app.tenant_id
     router.IsTenantTable(),                 // marks route as the tenant entity (PK = tenant ID)
 
     // Scoped roles (partitioned access)
@@ -318,17 +318,20 @@ authInfo := &router.AuthInfo{
 
 Behaviour: CREATE auto-sets tenant field, GET/LIST auto-filters, UPDATE re-enforces tenant field, cross-tenant returns 404, missing TenantID returns 401. Children inherit from parent.
 
-### PostgreSQL Row-Level Security (RLS)
+### Row-Level Security (RLS)
 
-For PostgreSQL deployments, pass `true` as the second argument to `WithTenantScope` to enable defense-in-depth via RLS policies:
+For PostgreSQL and SQL Server deployments, pass `true` as the second argument to `WithTenantScope` to enable defense-in-depth via RLS policies:
 
 ```go
 router.WithTenantScope("OrgID", true)
 ```
 
-When enabled, each request runs in a transaction with `SELECT set_config('app.tenant_id', '<id>', true)` so PostgreSQL RLS policies can scope queries. Application-level filtering still applies — RLS is purely additive. Configure RLS policies on your tables yourself (e.g., `CREATE POLICY tenant_isolation ON projects USING (org_id = current_setting('app.tenant_id'))`). The RLS middleware uses PostgreSQL-specific SQL — pointing it at SQLite will cause requests to fail with 500. Children inherit the parent's RLS setting.
+When enabled, each request runs in a transaction that carries the tenant ID as `app.tenant_id`, so the database's RLS policies can scope queries. Application-level filtering still applies — RLS is purely additive. Configure the policies on your tables yourself. Children inherit the parent's RLS setting. SQLite has no row-level security: an RLS route on SQLite answers every request with 500.
 
-**Audit + RLS**: Audit inserts run in the same RLS transaction as the CRUD operation, so RLS policies on your audit table apply to the audit insert. Either leave audit tables without RLS (typical for global audit logs), or ensure your auditor builds records that satisfy the audit table's policies (e.g., set the tenant column to match `current_setting('app.tenant_id')`). Misconfigured RLS on the audit table will fail the audit insert and roll back the whole transaction.
+- **PostgreSQL**: set with `SELECT set_config('app.tenant_id', '<id>', true)` (transaction-local). Policy: `CREATE POLICY tenant_isolation ON projects USING (org_id = current_setting('app.tenant_id'))`.
+- **SQL Server**: set with `sp_set_session_context` and read with `SESSION_CONTEXT(N'app.tenant_id')` in a security policy's predicate function. Session context belongs to the connection, so the framework holds one connection for the request, clears the tenant when the transaction ends, and closes the connection if it cannot be cleared.
+
+**Audit + RLS**: Audit inserts run in the same RLS transaction as the CRUD operation, so RLS policies on your audit table apply to the audit insert. Either leave audit tables without RLS (typical for global audit logs), or ensure your auditor builds records that satisfy the audit table's policies (e.g., set the tenant column to match the request's `app.tenant_id`). Misconfigured RLS on the audit table will fail the audit insert and roll back the whole transaction.
 
 ## Pattern: Scoped Roles
 
@@ -761,7 +764,7 @@ For each resource:
 
 ## External Database Connections
 
-Use `NewPostgresWithDB` or `NewSQLiteWithDB` when you need to manage the database connection externally (e.g., Vault rotating credentials, custom connection pooling):
+Use `NewPostgresWithDB`, `NewSQLServerWithDB` or `NewSQLiteWithDB` when you need to manage the database connection externally (e.g., Vault rotating credentials, custom connection pooling):
 
 ```go
 // Create your own *sql.DB with custom configuration
@@ -788,4 +791,16 @@ defer sqlDB.Close()
 - `NewPostgres(dsn)`: go-restgen owns the connection; `Cleanup()` closes it
 - `NewPostgresWithDB(sqlDB)`: you own the connection; `Cleanup()` does nothing to it
 
-Same pattern applies for SQLite with `NewSQLiteWithDB(sqlDB)`.
+Same pattern applies for SQLite with `NewSQLiteWithDB(sqlDB)` and SQL Server with `NewSQLServerWithDB(sqlDB)`.
+
+## SQL Server
+
+```go
+db, err := datastore.NewSQLServer("sqlserver://user:pass@localhost:1433?database=dbname")
+```
+
+- `NewSQLServer` contacts the server when called (Bun reads the server version); a failure is logged, not returned.
+- UUID primary keys: `bun:"id,pk,type:uniqueidentifier"`. `NewSQLServer` enables the driver's `guid conversion`; with `NewSQLServerWithDB` open the `*sql.DB` with `guid conversion=true` yourself or IDs read back scrambled.
+- `ilike` behaves as `like`; the column collation decides case sensitivity.
+- Store UTC times (Bun writes them with no offset). Bun's default time column is `datetime`; declare any other type in the tag (`bun:"created_at,type:datetime2"`), or cursor pagination sorted on that column pages incorrectly.
+- `?sum=` on a `bool` (`bit`) field returns a database error.

@@ -4,41 +4,26 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/uptrace/bun"
-	"github.com/uptrace/bun/dialect/pgdialect"
 
 	"github.com/sjgoldie/go-restgen/datastore"
 	"github.com/sjgoldie/go-restgen/metadata"
 )
 
-// sqlmockStore is a Store backed by go-sqlmock with the PostgreSQL dialect, so
-// the RLS paths (set_config, tenant transactions) can be exercised without a
-// live PostgreSQL. bun inlines placeholders before the driver sees the SQL, so
+// newSqlmockStore returns a PostgreSQL store backed by go-sqlmock, so the RLS
+// paths (set_config, tenant transactions) can be exercised without a live
+// PostgreSQL. bun inlines placeholders before the driver sees the SQL, so
 // expectations match the rendered statement.
-type sqlmockStore struct {
-	db *bun.DB
-}
-
-func (s *sqlmockStore) GetDB() *bun.DB            { return s.db }
-func (s *sqlmockStore) GetTimeout() time.Duration { return 30 * time.Second }
-func (s *sqlmockStore) IlikeOp() string           { return "ILIKE" }
-func (s *sqlmockStore) Cleanup()                  {}
-
-func newSqlmockStore(t *testing.T) (*sqlmockStore, sqlmock.Sqlmock) {
+func newSqlmockStore(t *testing.T) (*datastore.PostgreSQL, sqlmock.Sqlmock) {
 	t.Helper()
 	sqlDB, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal("sqlmock.New:", err)
 	}
-	db := bun.NewDB(sqlDB, pgdialect.New())
-	t.Cleanup(func() {
-		_ = db.Close()
-		_ = sqlDB.Close()
-	})
-	return &sqlmockStore{db: db}, mock
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return datastore.NewPostgresWithDB(sqlDB), mock
 }
 
 const (
@@ -61,7 +46,7 @@ func expectRequestTx(mock sqlmock.Sqlmock) {
 
 // runCreateUnderRLS mirrors the RLS request regime: tenant transaction in
 // context with an after-commit queue, a create on it, commit, then drain.
-func runCreateUnderRLS(t *testing.T, store *sqlmockStore, hook metadata.AfterCommitFunc[TestAuditItem]) {
+func runCreateUnderRLS(t *testing.T, store datastore.Store, hook metadata.AfterCommitFunc[TestAuditItem]) {
 	t.Helper()
 
 	meta := afterCommitMeta(hook)
@@ -71,11 +56,11 @@ func runCreateUnderRLS(t *testing.T, store *sqlmockStore, hook metadata.AfterCom
 	ctx := context.WithValue(context.Background(), metadata.MetadataKey, meta)
 	ctx = context.WithValue(ctx, metadata.TenantIDValueKey, "org-a")
 
-	reqTx, err := datastore.BeginTenantTx(ctx, store.GetDB(), "org-a")
+	reqTx, err := store.BeginTenantTx(ctx, "org-a")
 	if err != nil {
 		t.Fatal("failed to begin request transaction:", err)
 	}
-	ctx = context.WithValue(ctx, metadata.RLSTxKey, reqTx)
+	ctx = context.WithValue(ctx, metadata.RLSTxKey, reqTx.Tx())
 	ctx = datastore.WithAfterCommitQueue(ctx)
 
 	if _, err := wrapper.Create(ctx, TestAuditItem{Name: "Test", Status: "pending"}); err != nil {

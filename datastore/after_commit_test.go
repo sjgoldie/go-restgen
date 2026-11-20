@@ -395,7 +395,7 @@ func TestAfterCommit_RLSRouteFailsClosedWhenTenantTxCannotOpen(t *testing.T) {
 	meta := afterCommitMeta(hook)
 	meta.UseRLS = true
 	wrapper := &datastore.Wrapper[TestAuditItem]{Store: db}
-	// SQLite has no set_config, so the tenant transaction cannot be scoped.
+	// SQLite has no row-level security, so the tenant transaction cannot be opened.
 	ctx := context.WithValue(context.Background(), metadata.MetadataKey, meta)
 	ctx = context.WithValue(ctx, metadata.TenantIDValueKey, "org-a")
 
@@ -407,15 +407,15 @@ func TestAfterCommit_RLSRouteFailsClosedWhenTenantTxCannotOpen(t *testing.T) {
 	}
 }
 
-func TestBeginTenantTx_FailureReleasesConnection(t *testing.T) {
+func TestSQLite_BeginTenantTxNotSupported(t *testing.T) {
 	db, cleanup := setupAuditTestDB(t)
 	defer cleanup()
 
 	// With a single connection, a leaked transaction would block the next query.
 	db.GetDB().SetMaxOpenConns(1)
 
-	if _, err := datastore.BeginTenantTx(context.Background(), db.GetDB(), "org-a"); err == nil {
-		t.Fatal("expected BeginTenantTx to fail on SQLite (no set_config)")
+	if _, err := db.BeginTenantTx(context.Background(), "org-a"); !errors.Is(err, datastore.ErrRLSNotSupported) {
+		t.Fatalf("expected ErrRLSNotSupported on SQLite, got %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -81,7 +81,7 @@ router.RegisterRoutes[Model](builder, "/path",
 
     // Multi-tenant isolation
     router.WithTenantScope("OrgID"),        // app-level filtering
-    router.WithTenantScope("OrgID", true),  // app-level + PostgreSQL RLS (set_config app.tenant_id)
+    router.WithTenantScope("OrgID", true),  // app-level + database RLS on PostgreSQL or SQL Server (app.tenant_id)
     router.IsTenantTable(),
 
     // Scoped roles: rows divided by a partition; children inherit it through their parent
@@ -385,10 +385,10 @@ router.RegisterRoutes[Project](b, "/projects",
 
 Auth middleware must set `TenantID` on `AuthInfo`.
 
-For PostgreSQL deployments, pass `true` as the second arg to enable Row-Level Security (RLS) as defense-in-depth. The middleware wraps requests in a transaction with `SELECT set_config('app.tenant_id', '<id>', true)`. You configure RLS policies on your tables (e.g., `CREATE POLICY tenant_isolation ON projects USING (org_id = current_setting('app.tenant_id'))`). Application-level filtering still applies — RLS is additive. SQLite doesn't support `set_config`, so RLS-enabled routes will fail on SQLite.
+For PostgreSQL and SQL Server deployments, pass `true` as the second arg to enable Row-Level Security (RLS) as defense-in-depth. The middleware wraps requests in a transaction that carries the tenant ID as `app.tenant_id`: `SELECT set_config('app.tenant_id', '<id>', true)` on PostgreSQL, `sp_set_session_context` on SQL Server. You configure RLS policies on your tables (PostgreSQL: `CREATE POLICY tenant_isolation ON projects USING (org_id = current_setting('app.tenant_id'))`; SQL Server: a security policy whose predicate reads `SESSION_CONTEXT(N'app.tenant_id')`). Application-level filtering still applies — RLS is additive. SQLite has no row-level security, so RLS-enabled routes fail on SQLite.
 
 ```go
-router.WithTenantScope("OrgID", true)  // app filtering + PostgreSQL RLS
+router.WithTenantScope("OrgID", true)  // app filtering + database RLS
 ```
 
 Audit inserts share the RLS transaction, so RLS policies on the audit table apply to audit records. Either leave audit tables without RLS, or ensure auditor records satisfy the policies — misconfigured RLS on the audit table fails the audit insert and rolls back the whole transaction.
@@ -464,7 +464,10 @@ db, _ := datastore.NewSQLite(":memory:")
 // PostgreSQL
 db, _ := datastore.NewPostgres("postgres://user:pass@localhost:5432/dbname?sslmode=disable")
 
-// External connection (you own the *sql.DB)
+// SQL Server (UUID keys: bun:"id,pk,type:uniqueidentifier")
+db, _ := datastore.NewSQLServer("sqlserver://user:pass@localhost:1433?database=dbname")
+
+// External connection (you own the *sql.DB); also NewSQLServerWithDB, NewSQLiteWithDB
 db := datastore.NewPostgresWithDB(sqlDB)
 
 // Always:

@@ -1,12 +1,17 @@
 package datastore
 
 import (
+	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/pgdialect"
 	"github.com/uptrace/bun/driver/pgdriver"
+
+	apperrors "github.com/sjgoldie/go-restgen/errors"
 )
 
 // PostgreSQL implements Store for PostgreSQL databases
@@ -64,6 +69,37 @@ func (p *PostgreSQL) GetTimeout() time.Duration {
 
 func (p *PostgreSQL) IlikeOp() string {
 	return "ILIKE"
+}
+
+// TranslateError maps PostgreSQL unique_violation (23505) and
+// foreign_key_violation (23503) errors to application errors.
+func (p *PostgreSQL) TranslateError(err error) error {
+	var pgErr pgdriver.Error
+	if errors.As(err, &pgErr) {
+		switch pgErr.Field('C') {
+		case "23505":
+			return apperrors.ErrDuplicate
+		case "23503":
+			return apperrors.ErrInvalidReference
+		}
+	}
+	return err
+}
+
+// BeginTenantTx begins a transaction and scopes it to tenantID with
+// SELECT set_config('app.tenant_id', tenantID, true), so PostgreSQL row-level
+// security policies apply to every statement on the returned transaction.
+// The setting is transaction-local and dies with the transaction.
+func (p *PostgreSQL) BeginTenantTx(ctx context.Context, tenantID string) (TenantTx, error) {
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TenantTx{}, fmt.Errorf("begin tenant transaction: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "SELECT set_config('app.tenant_id', ?, true)", tenantID); err != nil {
+		_ = tx.Rollback()
+		return TenantTx{}, fmt.Errorf("set tenant id: %w", err)
+	}
+	return NewTenantTx(tx, nil), nil
 }
 
 func (p *PostgreSQL) Cleanup() {

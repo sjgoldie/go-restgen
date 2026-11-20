@@ -5,7 +5,7 @@ package router
 // All models in the hierarchy must have this field. Children inherit from parent.
 type TenantConfig struct {
 	Field string // Go field name holding tenant ID (e.g., "OrgID")
-	RLS   bool   // If true, wrap requests in a transaction with SET LOCAL app.tenant_id (PostgreSQL RLS)
+	RLS   bool   // If true, wrap requests in a transaction scoped to the tenant for database RLS (PostgreSQL, SQL Server)
 }
 
 // TenantTableConfig marks a route as the tenant entity itself.
@@ -15,9 +15,9 @@ type TenantTableConfig struct{}
 
 // WithTenantScope returns a TenantConfig that enables tenant scoping.
 // The field parameter is the Go struct field name holding the tenant ID.
-// The optional useRLS parameter enables PostgreSQL Row-Level Security support.
-// When RLS is enabled, each request is wrapped in a transaction with
-// SET LOCAL app.tenant_id set to the authenticated tenant ID.
+// The optional useRLS parameter enables database Row-Level Security support on
+// PostgreSQL and SQL Server. When RLS is enabled, each request is wrapped in a
+// transaction with app.tenant_id set to the authenticated tenant ID.
 // Configure on the root route — child routes inherit automatically.
 func WithTenantScope(field string, useRLS ...bool) TenantConfig {
 	rls := false

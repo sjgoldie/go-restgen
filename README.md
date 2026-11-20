@@ -21,7 +21,7 @@ I have leaned heavily on Claude Code (https://www.claude.com/product/claude-code
 - 🔒 **Type-safe** - Leverage Go generics for compile-time type checking
 - 🔐 **Granular auth** - Flexible authentication, authorization, and ownership controls
 - 🌳 **Nested resources** - Automatic parent-child relationships with full chain validation
-- 🗄️ **Database agnostic** - Supports PostgreSQL and SQLite out of the box
+- 🗄️ **Database agnostic** - Supports PostgreSQL, SQL Server and SQLite out of the box
 - 🏗️ **Production-ready** - Built on battle-tested libraries (Chi router, Bun ORM)
 - 📦 **Composable** - Mix generated routes with custom handlers
 - 🧪 **Testable** - SQLite in-memory database for fast tests
@@ -96,6 +96,30 @@ if err := datastore.Initialize(db); err != nil {
 defer datastore.Cleanup()
 ```
 
+### SQL Server
+
+```go
+import "github.com/sjgoldie/go-restgen/datastore"
+
+db, err := datastore.NewSQLServer("sqlserver://user:pass@localhost:1433?database=dbname")
+if err != nil {
+    log.Fatal(err)
+}
+if err := datastore.Initialize(db); err != nil {
+    log.Fatal(err)
+}
+defer datastore.Cleanup()
+```
+
+The connection string is any form [go-mssqldb](https://github.com/microsoft/go-mssqldb) accepts (`sqlserver://` URL, ADO or ODBC). Things that differ from the other databases:
+
+- **Connects on startup.** Bun's SQL Server dialect reads the server version when the datastore is created, so `NewSQLServer` contacts the server. If it cannot, Bun logs the failure and startup continues.
+- **UUID primary keys.** Declare the column as `uniqueidentifier` (`bun:"id,pk,type:uniqueidentifier"`). `NewSQLServer` always enables the driver's `guid conversion` setting so the IDs round-trip through `uuid.UUID` unchanged.
+- **`ilike`.** SQL Server has no `ILIKE`. Both `like` and `ilike` use `LIKE`, and the column's collation decides whether it is case-sensitive.
+- **Time columns.** Bun writes times with no UTC offset, so store UTC times. Bun's default column type is `datetime`; declare any other type in the model's tag (`bun:"created_at,type:datetime2"`). Cursor pagination uses the declared type to compare at the column's precision, so a `datetime2` or `datetimeoffset` column left undeclared pages incorrectly when it is the sort field.
+- **Sums.** `bit` columns cannot be summed; `?sum=` on a `bool` field returns a database error.
+- **Foreign keys.** Error 547 (a statement conflicted with a constraint) is returned as `invalid_reference`.
+
 ### SQLite
 
 ```go
@@ -117,7 +141,7 @@ db, err := datastore.NewSQLite("./data.db")
 
 ### Query Timeout
 
-Every datastore operation runs under a per-query timeout: 30 seconds on PostgreSQL, 5 seconds on SQLite. Override it with `WithTimeout` on any constructor, including the `WithDB` variants:
+Every datastore operation runs under a per-query timeout: 30 seconds on PostgreSQL and SQL Server, 5 seconds on SQLite. Override it with `WithTimeout` on any constructor, including the `WithDB` variants:
 
 ```go
 db, err := datastore.NewPostgres(dsn, datastore.WithTimeout(10*time.Second))
@@ -128,7 +152,7 @@ Zero or negative values are ignored and the default applies. A query that exceed
 
 ### Using an External Database Connection
 
-Use `NewPostgresWithDB` or `NewSQLiteWithDB` when you need to manage the database connection externally, such as with Vault rotating credentials or custom connection pooling:
+Use `NewPostgresWithDB`, `NewSQLServerWithDB` or `NewSQLiteWithDB` when you need to manage the database connection externally, such as with Vault rotating credentials or custom connection pooling:
 
 ```go
 import (
@@ -156,8 +180,14 @@ defer sqlDB.Close()
 ```
 
 **Connection ownership:**
-- `NewPostgres(dsn)` / `NewSQLite(dsn)`: go-restgen owns the connection; `Cleanup()` closes it
-- `NewPostgresWithDB(sqlDB)` / `NewSQLiteWithDB(sqlDB)`: you own the connection; `Cleanup()` does NOT close it - you must close it yourself
+- `NewPostgres(dsn)` / `NewSQLServer(dsn)` / `NewSQLite(dsn)`: go-restgen owns the connection; `Cleanup()` closes it
+- `NewPostgresWithDB(sqlDB)` / `NewSQLServerWithDB(sqlDB)` / `NewSQLiteWithDB(sqlDB)`: you own the connection; `Cleanup()` does NOT close it - you must close it yourself
+
+**SQL Server:** open the `*sql.DB` you pass to `NewSQLServerWithDB` with the driver's `guid conversion=true` connection parameter if your models use `uuid.UUID`. Without it the driver returns `uniqueidentifier` values in SQL Server's byte order and IDs read back scrambled.
+
+```go
+sqlDB, err := sql.Open("sqlserver", "sqlserver://user:pass@localhost:1433?database=dbname&guid+conversion=true")
+```
 
 ## Primary Key Types
 
@@ -797,7 +827,7 @@ go-restgen supports automatic multi-tenant data isolation, ensuring each tenant'
 
 Multi-tenancy is configured per-route using two options:
 
-- **`WithTenantScope(field, useRLS...)`** — Scopes all queries by the tenant ID stored in the named field. Auto-sets the field on create and update. Child routes inherit automatically. Pass `true` as the optional second argument to enable PostgreSQL Row-Level Security (see [PostgreSQL Row-Level Security](#postgresql-row-level-security-rls)).
+- **`WithTenantScope(field, useRLS...)`** — Scopes all queries by the tenant ID stored in the named field. Auto-sets the field on create and update. Child routes inherit automatically. Pass `true` as the optional second argument to enable database Row-Level Security on PostgreSQL or SQL Server (see [Row-Level Security](#row-level-security-rls)).
 - **`IsTenantTable()`** — Marks the route as the tenant entity itself (e.g., Organization). The model's primary key IS the tenant ID, so queries filter on the primary key column (whatever it is named) equalling the tenant ID. A create on this route targets the caller's own tenant: an omitted primary key is filled with `AuthInfo.TenantID`, and a different one is rejected with `400 validation_error`, so one tenant cannot pre-create another tenant's record.
 
 The tenant ID comes from `AuthInfo.TenantID`, which you populate in your auth middleware.
@@ -906,46 +936,69 @@ Tenant scoping works with all other go-restgen features:
 
 See the [tenant example](./examples/tenant) for a complete working example with organizations, projects, tasks, and comprehensive cross-tenant isolation tests.
 
-### PostgreSQL Row-Level Security (RLS)
+### Row-Level Security (RLS)
 
-For applications running on PostgreSQL, `WithTenantScope` accepts an optional second argument that enables defense-in-depth at the database level via Row-Level Security policies.
+For applications running on PostgreSQL or SQL Server, `WithTenantScope` accepts an optional second argument that enables defense-in-depth at the database level via Row-Level Security policies.
 
 ```go
 // Application-level filtering only (default)
 router.WithTenantScope("OrgID")
 
-// Application-level filtering + PostgreSQL RLS
+// Application-level filtering + database RLS
 router.WithTenantScope("OrgID", true)
 ```
 
-When RLS is enabled, each request is wrapped in a transaction with `SELECT set_config('app.tenant_id', '<id>', true)` so PostgreSQL RLS policies can scope queries to the tenant. The transaction commits on 2xx/3xx responses and rolls back on 4xx/5xx.
+When RLS is enabled, each request is wrapped in a transaction that carries the tenant ID as `app.tenant_id`, so your RLS policies can scope queries to the tenant. The transaction commits on 2xx/3xx responses and rolls back on 4xx/5xx.
 
 **Important:**
 - Application-level tenant filtering still applies — RLS is purely additive.
-- You must configure RLS policies on your tables yourself. Example:
-  ```sql
-  ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-  CREATE POLICY tenant_isolation ON projects
-      USING (org_id = current_setting('app.tenant_id'));
-  ```
-- RLS uses PostgreSQL-specific SQL (`set_config`). Pointing it at SQLite will cause requests to fail. Only enable on PostgreSQL deployments.
+- You must configure RLS policies on your tables yourself (examples below).
+- SQLite has no row-level security. An RLS route on SQLite answers every request with 500.
 - Child routes inherit the parent's RLS setting along with the tenant scope.
+
+#### PostgreSQL
+
+The tenant is set with `SELECT set_config('app.tenant_id', '<id>', true)`. The setting is local to the transaction.
+
+```sql
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON projects
+    USING (org_id = current_setting('app.tenant_id'));
+```
+
+#### SQL Server
+
+The tenant is set with `sp_set_session_context` under the key `app.tenant_id`, and policies read it with `SESSION_CONTEXT(N'app.tenant_id')`.
+
+```sql
+CREATE FUNCTION dbo.fn_tenant(@org_id varchar(255))
+    RETURNS TABLE WITH SCHEMABINDING
+    AS RETURN SELECT 1 AS ok
+       WHERE @org_id = CAST(SESSION_CONTEXT(N'app.tenant_id') AS varchar(255));
+
+CREATE SECURITY POLICY dbo.tenant_isolation
+    ADD FILTER PREDICATE dbo.fn_tenant(org_id) ON dbo.projects,
+    ADD BLOCK PREDICATE dbo.fn_tenant(org_id) ON dbo.projects
+    WITH (STATE = ON);
+```
+
+Session context belongs to the connection, not the transaction, so go-restgen holds one connection for the request, clears the tenant when the transaction ends (commit, rollback or panic), and only then returns the connection to the pool. A connection whose tenant cannot be cleared is closed instead of returned. A connection with no tenant set sees no rows of a protected table.
 
 #### Audit and RLS
 
 When `WithAudit` is configured, the audit insert runs inside the same RLS transaction as the CRUD operation. This means any RLS policies on your audit table will apply to the audit insert. There are three scenarios:
 
 1. **Audit table has no RLS** — works normally. Recommended for global audit logs.
-2. **Audit table has matching per-tenant RLS** — works as defense-in-depth. The audit record's tenant column must match `current_setting('app.tenant_id')`, otherwise the insert fails. This *prevents* writing audit records to the wrong tenant.
+2. **Audit table has matching per-tenant RLS** — works as defense-in-depth. The audit record's tenant column must match the request's `app.tenant_id`, otherwise the insert fails. This *prevents* writing audit records to the wrong tenant.
 3. **Audit table has RLS policies that the audit record doesn't satisfy** — the audit insert fails, which rolls back the entire transaction (including the CRUD operation). Configure your audit table's policies to match how your auditor function builds records.
 
 The atomicity guarantee (CRUD + audit succeed or fail together) is preserved either way.
 
 #### After-Commit Hooks and RLS
 
-When `WithAfterCommit` is configured on an RLS route, the hook runs after the request transaction commits, inside a fresh transaction scoped to the same tenant with the same `set_config('app.tenant_id', ...)` call the request used. Every datastore or service call made with `ac.Ctx` is therefore subject to your RLS policies exactly as it is during the request. If that transaction cannot be opened the hook is skipped and the failure logged; it is never run unscoped. The hook's transaction commits when the hook returns `nil` and rolls back if it returns an error or panics.
+When `WithAfterCommit` is configured on an RLS route, the hook runs after the request transaction commits, inside a fresh transaction scoped to the same tenant in the same way as the request's. Every datastore or service call made with `ac.Ctx` is therefore subject to your RLS policies exactly as it is during the request. If that transaction cannot be opened the hook is skipped and the failure logged; it is never run unscoped. The hook's transaction commits when the hook returns `nil` and rolls back if it returns an error or panics.
 
-If you manage your own transaction under `metadata.RLSTxKey`, wrap the context with `datastore.WithAfterCommitQueue` before running datastore operations and call `datastore.RunAfterCommit` once you have committed. Hooks scheduled on a transaction without a queue are skipped with an error log rather than run before commit.
+If you manage your own transaction under `metadata.RLSTxKey`, open it with the store's `BeginTenantTx`, put its `Tx()` in context, and end it with `Commit` or `Rollback` on the returned `TenantTx` so the store can release the tenant. Wrap the context with `datastore.WithAfterCommitQueue` before running datastore operations and call `datastore.RunAfterCommit` once you have committed. Hooks scheduled on a transaction without a queue are skipped with an error log rather than run before commit.
 
 ## Scoped Roles (Partitioned Access)
 
@@ -1243,8 +1296,8 @@ GET /users?filter[Status]=active&filter[Role]=admin
 | `gte` | Greater than or equal | `filter[Age][gte]=18` |
 | `lt` | Less than | `filter[Age][lt]=65` |
 | `lte` | Less than or equal | `filter[Age][lte]=65` |
-| `like` | SQL LIKE pattern (case-sensitive on PostgreSQL) | `filter[Name][like]=John%` |
-| `ilike` | Case-insensitive LIKE pattern | `filter[Name][ilike]=john%` |
+| `like` | SQL LIKE pattern (case-sensitive on PostgreSQL; decided by the column collation on SQL Server) | `filter[Name][like]=John%` |
+| `ilike` | Case-insensitive LIKE pattern (same as `like` on SQL Server) | `filter[Name][ilike]=john%` |
 | `in` | In list | `filter[Status][in]=active,pending` |
 | `nin` | Not in list | `filter[Status][nin]=deleted,archived` |
 | `bt` | Between (inclusive) | `filter[Age][bt]=18,65` |
@@ -2751,7 +2804,7 @@ Service Layer (Business Logic)
     ↓
 Datastore Layer (Database Operations)
     ↓
-Database (PostgreSQL / SQLite via Bun ORM)
+Database (PostgreSQL / SQL Server / SQLite via Bun ORM)
 ```
 
 ### Packages
@@ -2773,7 +2826,16 @@ You can add support for other databases by implementing the `datastore.Store` in
 type Store interface {
     GetDB() *bun.DB
     GetTimeout() time.Duration
-    IlikeOp() string // SQL operator for case-insensitive LIKE ("ILIKE" on PostgreSQL, "LIKE" on SQLite)
+    IlikeOp() string // SQL operator for case-insensitive LIKE ("ILIKE" on PostgreSQL, "LIKE" on SQL Server and SQLite)
+
+    // Maps the driver's unique and foreign-key violations to errors.ErrDuplicate
+    // and errors.ErrInvalidReference; returns any other error unchanged.
+    TranslateError(err error) error
+
+    // Begins a transaction scoped to the tenant for row-level security.
+    // Return datastore.ErrRLSNotSupported if the database has none.
+    BeginTenantTx(ctx context.Context, tenantID string) (TenantTx, error)
+
     Cleanup()
 }
 ```
@@ -2796,6 +2858,23 @@ func (s *MySQL) GetTimeout() time.Duration {
 
 func (s *MySQL) IlikeOp() string {
     return "LIKE" // MySQL LIKE is case-insensitive under the default collations
+}
+
+func (s *MySQL) TranslateError(err error) error {
+    var myErr *mysql.MySQLError
+    if errors.As(err, &myErr) {
+        switch myErr.Number {
+        case 1062:
+            return apperrors.ErrDuplicate
+        case 1451, 1452:
+            return apperrors.ErrInvalidReference
+        }
+    }
+    return err
+}
+
+func (s *MySQL) BeginTenantTx(ctx context.Context, tenantID string) (datastore.TenantTx, error) {
+    return datastore.TenantTx{}, datastore.ErrRLSNotSupported
 }
 
 func (s *MySQL) Cleanup() {
@@ -3031,6 +3110,7 @@ go-restgen builds on these excellent projects:
 ## Roadmap
 
 - [x] SQLite support
+- [x] SQL Server support, including row-level security
 - [x] Nested resource support with automatic parent validation
 - [x] Multi-registration support (same model at different routes with different configs)
 - [x] Query parameter filtering and sorting

@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"github.com/uptrace/bun"
-	"github.com/uptrace/bun/driver/pgdriver"
+	"github.com/uptrace/bun/dialect/feature"
 	"github.com/uptrace/bun/schema"
 
 	apperrors "github.com/sjgoldie/go-restgen/errors"
@@ -58,7 +58,7 @@ type preFetchResult[T any] struct {
 }
 
 // getDB returns the RLS transaction from context if available, otherwise the connection pool.
-// When RLS middleware wraps a request in a transaction with SET LOCAL app.tenant_id,
+// When RLS middleware wraps a request in a tenant-scoped transaction,
 // the transaction is stored in context. This ensures all queries in the request
 // execute within that transaction and see the RLS-scoped data.
 func (w *Wrapper[T]) getDB(ctx context.Context) bun.IDB {
@@ -76,6 +76,16 @@ func (w *Wrapper[T]) runInTx(ctx context.Context, fn func(ctx context.Context, t
 		return fn(ctx, tx)
 	}
 	return w.Store.GetDB().RunInTx(ctx, nil, fn)
+}
+
+// returningAll is the expression that reads back every column of a written row.
+// A dialect that returns rows through an OUTPUT clause (SQL Server) has to name
+// the INSERTED pseudo-table; the others take a plain RETURNING *.
+func (w *Wrapper[T]) returningAll() string {
+	if w.Store.GetDB().HasFeature(feature.Output) {
+		return "INSERTED.*"
+	}
+	return "*"
 }
 
 // defaultParentJoinCol returns the parent join column, defaulting to "id" if empty.
@@ -286,7 +296,7 @@ func (w *Wrapper[T]) Create(ctx context.Context, item T) (*T, error) {
 	if meta.Auditor != nil {
 		err = w.runInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
 			// Insert the item
-			_, err := tx.NewInsert().Model(&item).Returning("*").Exec(ctx)
+			_, err := tx.NewInsert().Model(&item).Returning(w.returningAll()).Exec(ctx)
 			if err != nil {
 				return err
 			}
@@ -295,7 +305,7 @@ func (w *Wrapper[T]) Create(ctx context.Context, item T) (*T, error) {
 		})
 	} else {
 		// No audit, just insert directly
-		_, err = w.getDB(ctx).NewInsert().Model(&item).Returning("*").Exec(ctx)
+		_, err = w.getDB(ctx).NewInsert().Model(&item).Returning(w.returningAll()).Exec(ctx)
 	}
 
 	if err != nil {
@@ -371,7 +381,7 @@ func (w *Wrapper[T]) updateWithOp(ctx context.Context, id string, item T, op met
 	if meta.Auditor != nil {
 		err = w.runInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
 			// Update the item
-			err := tx.NewUpdate().Model(&item).WherePK().Returning("*").Scan(ctx)
+			err := tx.NewUpdate().Model(&item).WherePK().Returning(w.returningAll()).Scan(ctx)
 			if err != nil {
 				return err
 			}
@@ -380,7 +390,7 @@ func (w *Wrapper[T]) updateWithOp(ctx context.Context, id string, item T, op met
 		})
 	} else {
 		// No audit, just update directly
-		err = w.getDB(ctx).NewUpdate().Model(&item).WherePK().Returning("*").Scan(ctx)
+		err = w.getDB(ctx).NewUpdate().Model(&item).WherePK().Returning(w.returningAll()).Scan(ctx)
 	}
 
 	if err != nil {
@@ -425,9 +435,10 @@ func (w *Wrapper[T]) Delete(ctx context.Context, id string) error {
 	// If audit is configured, wrap in transaction
 	if meta.Auditor != nil {
 		err = w.runInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
-			// Delete the item using ?TablePKs to support any PK type
+			// Delete the item using ?PKs to support any PK type. The column is left
+			// unqualified because not every dialect aliases the table in a DELETE.
 			var txErr error
-			result, txErr = tx.NewDelete().Model(&item).Where("?TablePKs = ?", id).Exec(ctx)
+			result, txErr = tx.NewDelete().Model(&item).Where("?PKs = ?", id).Exec(ctx)
 			if txErr != nil {
 				return txErr
 			}
@@ -435,8 +446,8 @@ func (w *Wrapper[T]) Delete(ctx context.Context, id string) error {
 			return w.runAudit(ctx, tx, meta, metadata.OpDelete, existing, nil)
 		})
 	} else {
-		// No audit, just delete directly using ?TablePKs to support any PK type
-		result, err = w.getDB(ctx).NewDelete().Model(&item).Where("?TablePKs = ?", id).Exec(ctx)
+		// No audit, just delete directly using ?PKs to support any PK type
+		result, err = w.getDB(ctx).NewDelete().Model(&item).Where("?PKs = ?", id).Exec(ctx)
 	}
 
 	if err != nil {
@@ -1383,7 +1394,7 @@ func (w *Wrapper[T]) applyCursorWhere(query *bun.SelectQuery, opts *metadata.Que
 		}
 		cols = append(cols, colInfo{
 			col: sc.col,
-			val: cursor.Values[i],
+			val: w.cursorValue(meta.ModelType, sc.col, cursor.Values[i]),
 			op:  op,
 		})
 	}
@@ -1993,7 +2004,7 @@ func (w *Wrapper[T]) BatchCreate(ctx context.Context, items []T) ([]*T, error) {
 			}
 
 			// Insert the item
-			_, err := tx.NewInsert().Model(item).Returning("*").Exec(ctx)
+			_, err := tx.NewInsert().Model(item).Returning(w.returningAll()).Exec(ctx)
 			if err != nil {
 				return w.translateError(err)
 			}
@@ -2074,7 +2085,7 @@ func (w *Wrapper[T]) batchUpdateWithOp(ctx context.Context, items []T, op metada
 			}
 
 			// Update the item
-			err := tx.NewUpdate().Model(item).WherePK().Returning("*").Scan(ctx)
+			err := tx.NewUpdate().Model(item).WherePK().Returning(w.returningAll()).Scan(ctx)
 			if err != nil {
 				return w.translateError(err)
 			}
@@ -2127,7 +2138,7 @@ func (w *Wrapper[T]) BatchDelete(ctx context.Context, items []T) error {
 			item := &items[i]
 
 			// Delete the item
-			result, err := tx.NewDelete().Model(item).Where("?TablePKs = ?", preFetch.ids[i]).Exec(ctx)
+			result, err := tx.NewDelete().Model(item).Where("?PKs = ?", preFetch.ids[i]).Exec(ctx)
 			if err != nil {
 				return w.translateError(err)
 			}
@@ -2635,7 +2646,8 @@ func (w *Wrapper[T]) buildExistsChain(ctx context.Context, baseMeta *metadata.Ty
 	return innerSubq
 }
 
-// translateError converts database errors to application errors
+// translateError converts database errors to application errors. Constraint
+// violations are driver-specific, so the store translates those.
 func (w *Wrapper[T]) translateError(err error) error {
 	if errors.Is(err, sql.ErrConnDone) {
 		return apperrors.ErrUnavailable
@@ -2643,20 +2655,5 @@ func (w *Wrapper[T]) translateError(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return apperrors.ErrNotFound
 	}
-	var pgErr pgdriver.Error
-	if errors.As(err, &pgErr) {
-		switch pgErr.Field('C') {
-		case "23505":
-			return apperrors.ErrDuplicate
-		case "23503":
-			return apperrors.ErrInvalidReference
-		}
-	}
-	if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-		return apperrors.ErrDuplicate
-	}
-	if strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
-		return apperrors.ErrInvalidReference
-	}
-	return err
+	return w.Store.TranslateError(err)
 }

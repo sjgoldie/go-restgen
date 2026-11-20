@@ -64,24 +64,6 @@ func queueFromContext(ctx context.Context) *afterCommitQueue {
 	return q
 }
 
-// BeginTenantTx begins a transaction on db and scopes it to tenantID with
-// SELECT set_config('app.tenant_id', tenantID, true), so PostgreSQL row-level
-// security policies apply to every statement on the returned transaction.
-// The setting is transaction-local and dies with the transaction.
-// If scoping fails the transaction is rolled back and the error returned, so a
-// caller never receives an unscoped transaction.
-func BeginTenantTx(ctx context.Context, db *bun.DB, tenantID string) (bun.Tx, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return bun.Tx{}, fmt.Errorf("begin tenant transaction: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, "SELECT set_config('app.tenant_id', ?, true)", tenantID); err != nil {
-		_ = tx.Rollback()
-		return bun.Tx{}, fmt.Errorf("set tenant id: %w", err)
-	}
-	return tx, nil
-}
-
 // afterCommit schedules the configured after-commit hook for a successful mutation.
 // Outside an RLS transaction the wrapper's own write has already committed, so the
 // hook runs immediately. Inside an RLS transaction the hook is queued for the
@@ -135,13 +117,13 @@ func (w *Wrapper[T]) runAfterCommit(ctx context.Context, meta *metadata.TypeMeta
 		return
 	}
 
-	tx, err := BeginTenantTx(ctx, w.Store.GetDB(), tenantID)
+	tx, err := w.Store.BeginTenantTx(ctx, tenantID)
 	if err != nil {
 		slog.ErrorContext(ctx, "after-commit hook skipped: failed to begin tenant transaction",
 			"type", meta.TypeName, "operation", op, "tenant_id", tenantID, "error", err)
 		return
 	}
-	ctx = context.WithValue(ctx, metadata.RLSTxKey, tx)
+	ctx = context.WithValue(ctx, metadata.RLSTxKey, tx.Tx())
 
 	if err := w.invokeAfterCommit(ctx, hook, op, oldItem, newItem); err != nil {
 		slog.ErrorContext(ctx, "after-commit hook failed", "type", meta.TypeName, "operation", op, "error", err)

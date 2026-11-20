@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/uptrace/bun"
 
 	"github.com/sjgoldie/go-restgen/metadata"
 )
@@ -331,6 +332,156 @@ func TestWrapWithRLS_RollbackErrorIsLoggedNotPropagated(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("sqlmock expectations not met: %v", err)
+	}
+}
+
+// =============================================================================
+// SQL Server: the tenant lives on the connection, so every way a request can end
+// must clear it before the connection returns to the pool.
+// =============================================================================
+
+const (
+	setTenantOrgASQL = `^EXEC sp_set_session_context @key = N'app\.tenant_id', @value = N'org-a'$`
+	clearTenantSQL   = `^EXEC sp_set_session_context @key = N'app\.tenant_id', @value = NULL$`
+)
+
+func TestWrapWithRLS_SQLServer_CommitsAndClearsTenant(t *testing.T) {
+	mock := useSqlmockSQLServer(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(setTenantOrgASQL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+	mock.ExpectExec(clearTenantSQL).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	var txInCtx bool
+	wrapped := wrapWithRLS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, txInCtx = r.Context().Value(metadata.RLSTxKey).(bun.Tx)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	w := httptest.NewRecorder()
+	wrapped.ServeHTTP(w, rlsRequestWithRLSMeta("org-a"))
+
+	if w.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if !txInCtx {
+		t.Error("expected the tenant transaction in the handler context")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("sqlmock expectations not met: %v", err)
+	}
+}
+
+func TestWrapWithRLS_SQLServer_RollsBackAndClearsTenantOnError(t *testing.T) {
+	mock := useSqlmockSQLServer(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(setTenantOrgASQL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectRollback()
+	mock.ExpectExec(clearTenantSQL).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	wrapped := wrapWithRLS(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+
+	w := httptest.NewRecorder()
+	wrapped.ServeHTTP(w, rlsRequestWithRLSMeta("org-a"))
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", w.Code)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("sqlmock expectations not met: %v", err)
+	}
+}
+
+func TestWrapWithRLS_SQLServer_ClearsTenantWhenHandlerPanics(t *testing.T) {
+	mock := useSqlmockSQLServer(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(setTenantOrgASQL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectRollback()
+	mock.ExpectExec(clearTenantSQL).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	wrapped := wrapWithRLS(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("handler exploded")
+	}))
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("expected the panic to propagate")
+			}
+		}()
+		wrapped.ServeHTTP(httptest.NewRecorder(), rlsRequestWithRLSMeta("org-a"))
+	}()
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("a panicking handler must not leave the tenant on the connection: %v", err)
+	}
+}
+
+func TestWrapWithRLS_SQLServer_SetTenantErrorReturns500(t *testing.T) {
+	mock := useSqlmockSQLServer(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(setTenantOrgASQL).WillReturnError(errors.New("set failed"))
+	mock.ExpectRollback()
+	mock.ExpectExec(clearTenantSQL).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	handlerCalled := false
+	wrapped := wrapWithRLS(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		handlerCalled = true
+	}))
+
+	w := httptest.NewRecorder()
+	wrapped.ServeHTTP(w, rlsRequestWithRLSMeta("org-a"))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 when the tenant cannot be set, got %d", w.Code)
+	}
+	if handlerCalled {
+		t.Error("handler should not be called when the tenant cannot be set")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("sqlmock expectations not met: %v", err)
+	}
+}
+
+func TestWrapWithRLS_SQLServer_ClosesConnectionWhenTenantCannotBeCleared(t *testing.T) {
+	mock := useSqlmockSQLServer(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(setTenantOrgASQL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+	mock.ExpectExec(clearTenantSQL).WillReturnError(errors.New("clear failed"))
+	mock.ExpectClose()
+
+	wrapped := wrapWithRLS(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	w := httptest.NewRecorder()
+	wrapped.ServeHTTP(w, rlsRequestWithRLSMeta("org-a"))
+
+	if w.Code != http.StatusOK {
+		t.Errorf("expected 200 (the request committed), got %d", w.Code)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("a connection whose tenant cannot be cleared must be closed, not pooled: %v", err)
+	}
+}
+
+func TestWrapWithRLS_SQLiteReturns500(t *testing.T) {
+	handlerCalled := false
+	wrapped := wrapWithRLS(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		handlerCalled = true
+	}))
+
+	w := httptest.NewRecorder()
+	wrapped.ServeHTTP(w, rlsRequestWithRLSMeta("org-a"))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 on a store without row-level security, got %d", w.Code)
+	}
+	if handlerCalled {
+		t.Error("handler must not run unscoped on an RLS route")
 	}
 }
 

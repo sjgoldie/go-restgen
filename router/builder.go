@@ -609,7 +609,7 @@ func createMetadataMiddleware(meta *metadata.TypeMetadata) func(http.Handler) ht
 // wrapHandler wraps a handler with auth middleware if configured, otherwise blocks unauthorized access
 // The authConfig's ChildAuth field is used for ?include= authorization
 // When RLS is enabled on the route, the RLS middleware is also applied (auth runs first,
-// then RLS wraps the request in a transaction with set_config('app.tenant_id', ...)).
+// then RLS wraps the request in a transaction scoped to the tenant).
 func wrapHandler(h http.Handler, authConfig *AuthConfig) http.Handler {
 	if authConfig != nil {
 		return wrapWithAuth(wrapWithRLS(h), authConfig)

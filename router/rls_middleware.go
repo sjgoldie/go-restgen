@@ -10,10 +10,11 @@ import (
 	"github.com/sjgoldie/go-restgen/metadata"
 )
 
-// wrapWithRLS wraps a handler with PostgreSQL Row-Level Security support.
+// wrapWithRLS wraps a handler with database Row-Level Security support.
 // When the route has UseRLS=true and a tenant ID is in context, the request
-// is wrapped in a transaction with set_config('app.tenant_id', <id>, true)
-// so that PostgreSQL RLS policies can scope queries to the tenant.
+// is wrapped in a transaction the store has scoped to that tenant
+// (set_config('app.tenant_id', ...) on PostgreSQL, sp_set_session_context on
+// SQL Server) so that the database's RLS policies can scope queries to it.
 //
 // On commit/rollback: the transaction commits if the handler returns 2xx/3xx,
 // rolls back on 4xx/5xx. This is consistent with HTTP semantics — error
@@ -48,7 +49,7 @@ func wrapWithRLS(next http.Handler) http.Handler {
 			return
 		}
 
-		tx, err := datastore.BeginTenantTx(ctx, store.GetDB(), tenantID)
+		tx, err := store.BeginTenantTx(ctx, tenantID)
 		if err != nil {
 			slog.ErrorContext(ctx, "RLS middleware: failed to begin tenant transaction", "error", err, "tenant_id", tenantID)
 			handler.WriteError(w, http.StatusInternalServerError, handler.ErrCodeInternalError, http.StatusText(http.StatusInternalServerError))
@@ -57,7 +58,7 @@ func wrapWithRLS(next http.Handler) http.Handler {
 
 		rw := &rlsStatusRecorder{ResponseWriter: w, status: http.StatusOK}
 
-		ctx = context.WithValue(ctx, metadata.RLSTxKey, tx)
+		ctx = context.WithValue(ctx, metadata.RLSTxKey, tx.Tx())
 		ctx = datastore.WithAfterCommitQueue(ctx)
 
 		handlerReturned := false
